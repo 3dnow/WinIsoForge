@@ -38,9 +38,6 @@
 #include <imapi2fs.h>
 #include <initguid.h> // 让 virtdisk.h 中的 VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT 在本编译单元内定义
 #include <virtdisk.h>
-#ifndef OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT
-#define OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT 1 // Windows SDK 中的定义值
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -442,30 +439,43 @@ unsigned long long EntrySize(const WIN32_FIND_DATAW& f) {
     return (static_cast<unsigned long long>(f.nFileSizeHigh) << 32) | f.nFileSizeLow;
 }
 
-// 枚举 dir 下的直接子项；回调返回 false 时停止。目录无法打开时返回 false（GetLastError 有效）。
+// 枚举 dir 下的直接子项；回调返回 false 时停止。
+// 目录无法打开、或枚举中途出错（如网络中断）时返回 false，此时 GetLastError 有效。
 template <typename Fn>
 bool EnumerateDirectory(const std::wstring& dir, Fn&& fn) {
     WIN32_FIND_DATAW ffd;
     HANDLE hFind = FindFirstFileExW(JoinPath(dir, L"*").c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch,
                                     nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (hFind == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND; // 空的驱动器根目录
+    bool stopped = false;
     do {
-        if (!IsDotEntry(ffd.cFileName) && !fn(ffd)) break;
+        if (!IsDotEntry(ffd.cFileName) && !fn(ffd)) {
+            stopped = true;
+            break;
+        }
     } while (FindNextFileW(hFind, &ffd));
+    const DWORD err = stopped ? ERROR_NO_MORE_FILES : GetLastError();
     FindClose(hFind);
-    return true;
+    SetLastError(err);
+    return err == ERROR_NO_MORE_FILES;
 }
 
-void ScanDirectory(const std::wstring& dir, size_t& files, unsigned long long& bytes) {
-    EnumerateDirectory(dir, [&](const WIN32_FIND_DATAW& f) {
-        if (IsDirectory(f)) {
-            if (!IsLinkDirectory(f)) ScanDirectory(JoinPath(dir, f.cFileName), files, bytes);
-        } else {
-            ++files;
-            bytes += EntrySize(f);
-        }
-        return true;
-    });
+// 用显式栈代替递归：UI 线程默认栈只有 1 MB，极深的目录树递归可能导致栈溢出
+void ScanDirectory(const std::wstring& root, size_t& files, unsigned long long& bytes) {
+    std::vector<std::wstring> pending{root};
+    while (!pending.empty()) {
+        const std::wstring dir = std::move(pending.back());
+        pending.pop_back();
+        EnumerateDirectory(dir, [&](const WIN32_FIND_DATAW& f) {
+            if (IsDirectory(f)) {
+                if (!IsLinkDirectory(f)) pending.push_back(JoinPath(dir, f.cFileName));
+            } else {
+                ++files;
+                bytes += EntrySize(f);
+            }
+            return true;
+        });
+    }
 }
 
 // ============================================================================
@@ -533,7 +543,7 @@ void AddDirectoryToIso(IFsiDirectoryItem* dir, const std::wstring& srcDir, const
         return true;
     });
     if (!opened)
-        LogProblem(stats.problems, L"[警告] 无法访问目录: %ls — %ls", rel.c_str(), Win32ErrorText(GetLastError()).c_str());
+        LogProblem(stats.problems, L"[警告] 无法（完整）读取目录: %ls — %ls", rel.c_str(), Win32ErrorText(GetLastError()).c_str());
 }
 
 // ============================================================================
@@ -749,11 +759,9 @@ public:
 
     DWORD Attach(const std::wstring& isoPath) {
         VIRTUAL_STORAGE_TYPE storageType = {VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
-        OPEN_VIRTUAL_DISK_PARAMETERS openParams = {};
-        openParams.Version = OPEN_VIRTUAL_DISK_VERSION_1;
-        openParams.Version1.RWDepth = OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT;
+        // 打开参数传 NULL 使用系统默认值（Rufus 等工具挂载 ISO 时也是这样做的）
         DWORD err = OpenVirtualDisk(&storageType, isoPath.c_str(), VIRTUAL_DISK_ACCESS_READ, OPEN_VIRTUAL_DISK_FLAG_NONE,
-                                    &openParams, &vhd_);
+                                    nullptr, &vhd_);
         if (err != ERROR_SUCCESS) {
             vhd_ = INVALID_HANDLE_VALUE;
             return err;
@@ -777,34 +785,18 @@ public:
         ULONG cb = sizeof(physical);
         err = GetVirtualDiskPhysicalPath(vhd_, &cb, physical); // 例如 \\.\CDROM1
         if (err != ERROR_SUCCESS) return err;
-        if (!QueryDeviceNumber(physical, device_)) return GetLastError() ? GetLastError() : ERROR_DEV_NOT_EXIST;
+        physicalPath_ = physical;
         return ERROR_SUCCESS;
     }
 
-    // 在系统卷列表中找到与虚拟光驱对应、且文件系统已就绪的卷
+    // 等待虚拟光驱的文件系统就绪，并确定访问它的根路径
     bool WaitForVolume(DWORD timeoutMs) {
         const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        bool haveDevice = false;
         do {
-            wchar_t volume[MAX_PATH];
-            HANDLE hFind = FindFirstVolumeW(volume, ARRAYSIZE(volume));
-            if (hFind != INVALID_HANDLE_VALUE) {
-                bool found = false;
-                do {
-                    std::wstring name(volume); // 形如 \\?\Volume{GUID}\（末尾带反斜杠）
-                    STORAGE_DEVICE_NUMBER n = {};
-                    if (name.size() > 1 && QueryDeviceNumber(name.substr(0, name.size() - 1), n) &&
-                        n.DeviceType == device_.DeviceType && n.DeviceNumber == device_.DeviceNumber) {
-                        wchar_t fsName[MAX_PATH + 1] = {};
-                        if (GetVolumeInformationW(name.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsName, ARRAYSIZE(fsName))) {
-                            root_ = name;
-                            fileSystem_ = fsName;
-                            found = true;
-                        }
-                    }
-                } while (!found && FindNextVolumeW(hFind, volume, ARRAYSIZE(volume)));
-                FindVolumeClose(hFind);
-                if (found) return true;
-            }
+            // 设备符号链接可能在挂载后稍晚才出现，因此也放在重试循环中
+            if (!haveDevice) haveDevice = QueryDeviceNumber(physicalPath_, device_);
+            if (haveDevice && (FindVolumeRoot() || FindDeviceRoot())) return true;
             Sleep(200);
         } while (GetTickCount64() < deadline && !Cancelled());
         return false;
@@ -832,8 +824,42 @@ public:
     }
 
 private:
+    // 文件系统已挂载时 GetVolumeInformation 才会成功
+    bool TryRoot(const std::wstring& root) {
+        wchar_t fsName[MAX_PATH + 1] = {};
+        if (!GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsName, ARRAYSIZE(fsName))) return false;
+        root_ = root;
+        fileSystem_ = fsName;
+        return true;
+    }
+
+    // 首选：在系统卷列表中找到设备号匹配的卷（\\?\Volume{GUID}\）
+    bool FindVolumeRoot() {
+        wchar_t volume[MAX_PATH];
+        HANDLE hFind = FindFirstVolumeW(volume, ARRAYSIZE(volume));
+        if (hFind == INVALID_HANDLE_VALUE) return false;
+        bool found = false;
+        do {
+            const std::wstring name(volume); // 末尾带反斜杠；打开设备时需去掉
+            STORAGE_DEVICE_NUMBER n = {};
+            found = name.size() > 1 && QueryDeviceNumber(name.substr(0, name.size() - 1), n) &&
+                    n.DeviceType == device_.DeviceType && n.DeviceNumber == device_.DeviceNumber && TryRoot(name);
+        } while (!found && FindNextVolumeW(hFind, volume, ARRAYSIZE(volume)));
+        FindVolumeClose(hFind);
+        return found;
+    }
+
+    // 备用：卷 GUID 尚未发布时，直接通过设备对象路径访问
+    bool FindDeviceRoot() {
+        if (device_.DeviceType != FILE_DEVICE_CD_ROM) return false;
+        wchar_t root[64];
+        StringCchPrintfW(root, ARRAYSIZE(root), L"\\\\?\\GLOBALROOT\\Device\\CdRom%lu\\", device_.DeviceNumber);
+        return TryRoot(root);
+    }
+
     HANDLE vhd_ = INVALID_HANDLE_VALUE;
     bool attached_ = false;
+    std::wstring physicalPath_;
     STORAGE_DEVICE_NUMBER device_ = {};
     std::wstring root_;
     std::wstring fileSystem_;
@@ -923,6 +949,17 @@ CompareResult CompareContents(const std::wstring& src, const std::wstring& iso, 
     }
 }
 
+// 通过句柄获取文件当前的真实大小：会跟随符号链接（目录枚举给出的是链接本身的大小 0），
+// 也不受 NTFS 目录项中缓存大小滞后的影响
+bool QueryFileSize(const std::wstring& path, unsigned long long& size) {
+    Handle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, 0, nullptr));
+    LARGE_INTEGER li = {};
+    if (!file.Valid() || !GetFileSizeEx(file.Get(), &li)) return false;
+    size = static_cast<unsigned long long>(li.QuadPart);
+    return true;
+}
+
 void VerifyFile(const std::wstring& src, const std::wstring& iso, const std::wstring& rel, unsigned long long srcSize,
                 VerifyStats& vs) {
     ++vs.checked;
@@ -933,6 +970,8 @@ void VerifyFile(const std::wstring& src, const std::wstring& iso, const std::wst
         LogProblem(vs.problems, L"[校验失败] 文件缺失: %ls", rel.c_str());
     } else {
         const unsigned long long isoSize = (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        unsigned long long actualSize = 0;
+        if (isoSize != srcSize && QueryFileSize(src, actualSize)) srcSize = actualSize; // 只在不一致时复查，避免额外开销
         if (isoSize != srcSize) {
             LogProblem(vs.problems, L"[校验失败] 大小不符: %ls（源 %llu 字节，ISO %llu 字节）", rel.c_str(), srcSize, isoSize);
         } else if (vs.content) {
@@ -955,7 +994,7 @@ void VerifyFile(const std::wstring& src, const std::wstring& iso, const std::wst
 }
 
 void VerifyDirectory(const std::wstring& srcDir, const std::wstring& isoDir, const std::wstring& rel, VerifyStats& vs) {
-    EnumerateDirectory(srcDir, [&](const WIN32_FIND_DATAW& f) -> bool {
+    const bool complete = EnumerateDirectory(srcDir, [&](const WIN32_FIND_DATAW& f) -> bool {
         if (Cancelled()) return false;
         const std::wstring childRel = rel + L'\\' + f.cFileName;
         const std::wstring childSrc = JoinPath(srcDir, f.cFileName);
@@ -972,6 +1011,14 @@ void VerifyDirectory(const std::wstring& srcDir, const std::wstring& isoDir, con
         }
         return true;
     });
+    if (!complete) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) // 权限问题是确定性的，构建阶段已报告过，这里不重复计为校验失败
+            Log(L"[警告] 无权访问源目录，其中内容未打包也未校验: %ls", rel.c_str());
+        else // 例如网络中断：否则这部分内容会被悄悄跳过，误报“校验通过”
+            LogProblem(vs.problems, L"[校验失败] 无法完整读取源目录，部分内容未能校验: %ls — %ls", rel.c_str(),
+                       Win32ErrorText(err).c_str());
+    }
 }
 
 JobResult VerifyIso(const JobParams& job) {
@@ -1776,11 +1823,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
     case WM_CLOSE:
         if (g_busy) {
-            if (MessageBoxW(hWnd, L"任务正在进行中，确定要取消并退出吗？", L"确认退出", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            const int answer = MessageBoxW(hWnd, L"任务正在进行中，确定要取消并退出吗？", L"确认退出", MB_YESNO | MB_ICONQUESTION);
+            if (answer != IDYES) return 0;
+            if (g_busy) { // 消息框有自己的消息循环，任务可能已在此期间结束
                 g_closeAfterJob = true;
                 if (!g_cancel) OnGenerateClicked(); // 触发取消；工作线程结束后自动关闭窗口
+                return 0;
             }
-            return 0;
         }
         DestroyWindow(hWnd);
         return 0;
