@@ -1,0 +1,2 @@
+// 把 app.manifest 作为 RT_MANIFEST (24) 资源嵌入 exe，资源 ID 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID
+1 24 "app.manifest"

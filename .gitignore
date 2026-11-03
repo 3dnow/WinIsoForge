@@ -1,0 +1,11 @@
+# CMake / Visual Studio 构建输出
+build/
+out/
+.vs/
+*.user
+*.aps
+*.exe
+*.obj
+*.pdb
+*.ilk
+CMakeUserPresets.json
