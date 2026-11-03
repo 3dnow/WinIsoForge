@@ -38,6 +38,9 @@
 #include <imapi2fs.h>
 #include <initguid.h> // 让 virtdisk.h 中的 VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT 在本编译单元内定义
 #include <virtdisk.h>
+#ifndef OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT
+#define OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT 1 // Windows SDK 中的定义值
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -653,7 +656,7 @@ bool CheckTargetVolume(const std::wstring& isoPath, unsigned long long total) {
 }
 
 bool WriteImage(IStream* image, const std::wstring& isoPath, unsigned long long total) {
-    if (!CheckTargetVolume(isoPath, total)) return false;
+    if (Cancelled() || !CheckTargetVolume(isoPath, total)) return false; // 取消时不要先截断已有的同名文件
 
     Handle out(CreateFileW(isoPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
@@ -748,6 +751,7 @@ public:
         VIRTUAL_STORAGE_TYPE storageType = {VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
         OPEN_VIRTUAL_DISK_PARAMETERS openParams = {};
         openParams.Version = OPEN_VIRTUAL_DISK_VERSION_1;
+        openParams.Version1.RWDepth = OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT;
         DWORD err = OpenVirtualDisk(&storageType, isoPath.c_str(), VIRTUAL_DISK_ACCESS_READ, OPEN_VIRTUAL_DISK_FLAG_NONE,
                                     &openParams, &vhd_);
         if (err != ERROR_SUCCESS) {
@@ -1525,8 +1529,9 @@ void OnJobDone(JobResult result) {
 // ============================================================================
 
 // 动态获取较新系统才有的 user32 函数（经 void(*)() 中转以避免函数指针类型转换告警）
-void (*GetUser32Proc(const char* name))() {
-    return reinterpret_cast<void (*)()>(GetProcAddress(GetModuleHandleW(L"user32.dll"), name));
+using GenericProc = void (*)();
+GenericProc GetUser32Proc(const char* name) {
+    return reinterpret_cast<GenericProc>(GetProcAddress(GetModuleHandleW(L"user32.dll"), name));
 }
 
 UINT QueryWindowDpi(HWND hWnd) {
